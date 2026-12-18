@@ -1,6 +1,5 @@
 """Four parallel Isaac Sim episodes with the original input, motion and scoring rules."""
 
-import os
 import random
 from types import SimpleNamespace
 
@@ -9,6 +8,8 @@ import torch
 
 from sft.inputs import ERASER_PROMPT, EXECUTE, REFRESH, condition
 
+from .sim.geometry import quat_matrix, tcp_world
+from .sim.settings import JOINT_LIMITS
 from .tasks import stable_seed
 
 MAX_STEPS = 240
@@ -45,7 +46,6 @@ def moved_others(start_row: dict, row: dict, target_slot: int) -> float:
 
 
 def calibrated_tip(row):
-    from scripted_expert import quat_matrix
 
     rotation = quat_matrix(row["link8_quat_wxyz"])
     origin = np.asarray(row["link8_pos"])
@@ -97,9 +97,6 @@ def query(env, obs, texts, mode, step, n, tips):
                     ann.get(view + "_in_image", False) and np.isfinite(depth) and depth > 0
                 )
         elif mode == "vector":
-            from scripted_expert import quat_matrix
-            from v2_expert import tcp_world
-
             if step == 0:
                 tips.append(calibrated_tip(row))
             delta = np.asarray(row["target_com"]) - tcp_world(tips[i], row)
@@ -110,18 +107,21 @@ def query(env, obs, texts, mode, step, n, tips):
     return inputs
 
 
-def rollout(env, model, safety, records, obs, starts, mode, onset=0, plans=None):
-    from rlinf.envs.action_utils import (
-        guard_infinigen_action_chunk,
-        prepare_actions_for_infinigen,
-    )
+def guard_actions(raw, last):
+    """Reject a complete eight-step chunk if any executed command violates the V2 limits."""
+    bounds = raw.new_tensor(JOINT_LIMITS)
+    q = raw[..., :7]
+    bad = (~torch.isfinite(raw) | (raw.abs() > 3.9)).any(dim=(1, 2))
+    bad |= ((q < bounds[:, 0] - 0.05) | (q > bounds[:, 1] + 0.05)).any(dim=(1, 2))
+    safe = torch.where(bad[:, None, None], last[:, None, :].to(raw), raw)
+    safe[..., -1] = (safe[..., -1] > 0.5).to(raw.dtype)
+    return safe, bad
 
+
+def rollout(env, model, records, obs, starts, mode, onset=0, plans=None):
     seed = stable_seed("batch-noise/" + "/".join(str(r["case_noise_seed"]) for r in records))
     if any(r["policy_noise_seed"] != seed for r in records):
         raise ValueError("Batch order differs from the recorded policy noise mapping")
-    os.environ["RLINF_OPENPI_DETERMINISTIC_EVAL_NOISE"] = "1"
-    os.environ["RLINF_OPENPI_EVAL_NOISE_SEED"] = str(seed)
-    model._eval_noise_counter = 0
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -136,23 +136,14 @@ def rollout(env, model, safety, records, obs, starts, mode, onset=0, plans=None)
         if step % EXECUTE == 0:
             inputs = query(env, obs, texts, mode, step, len(layouts[0]["slots"]), tips)
             with torch.inference_mode():
-                raw, _ = model.predict_action_batch(inputs, mode="eval", compute_values=False)
+                raw = model.predict_batch(inputs, seed + step // EXECUTE)
             raw = torch.as_tensor(raw).detach().clone()
             if raw.shape != (4, EXECUTE, 8):
                 raise ValueError(f"Unexpected action shape {raw.shape}")
             for i, outcome in enumerate(results):
                 if outcome:
                     raw[i] = last[i].to(raw)
-            safe, bad, _ = guard_infinigen_action_chunk(
-                raw,
-                last,
-                num_action_chunks=EXECUTE,
-                action_dim=8,
-                max_abs=min(3.9, float(safety.max_abs)),
-                joint_limits=safety.joint_limits,
-                joint_limit_tolerance=float(safety.joint_limit_tolerance),
-            )
-            chunk = prepare_actions_for_infinigen(safe, "openpi", EXECUTE, 8, True)
+            chunk, bad = guard_actions(raw, last)
             for i in range(4):
                 if not results[i] and bad[i]:
                     results[i] = (False, "unsafe_action_guard", step)

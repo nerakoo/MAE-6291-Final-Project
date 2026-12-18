@@ -1,4 +1,4 @@
-"""Isaac Sim child-process operations for edited observations and paired motion."""
+"""Isaac Sim operations for edited observations and paired motion."""
 
 import numpy as np
 
@@ -12,7 +12,8 @@ def external_only(raw, payload):
     import torch
     from openpi_client import image_tools
     from pxr import Usd, UsdGeom
-    from rlinf.envs.infinigen import v2_support as support
+
+    from benchmark.sim import v2_support as support
 
     stage = raw.sim.stage
     session = stage.GetSessionLayer()
@@ -81,7 +82,8 @@ def camera_images(raw, items):
 
 def restore(raw, payload):
     import torch
-    from rlinf.envs.infinigen import v2_support as v2
+
+    from benchmark.sim import v2_support as v2
 
     assert len(payload) == len(raw._v2_layouts)
     for e, (objects, layout) in enumerate(zip(payload, raw._v2_layouts)):
@@ -98,7 +100,8 @@ def restore(raw, payload):
 
 def move_targets(raw, payload):
     import torch
-    from rlinf.envs.infinigen import v2_support as v2
+
+    from benchmark.sim import v2_support as v2
 
     assert len(payload["slots"]) == len(raw._v2_layouts)
     moves = []
@@ -127,41 +130,3 @@ def move_targets(raw, payload):
         assert np.allclose(xyz, expected, atol=2e-5, rtol=0), (xyz, expected)
         moves.append({"status": status})
     return camera_images(raw, moves)
-
-
-def install(objects):
-    """Register operations in each Isaac child, alongside the native object-count adapter."""
-    if objects == 4:
-        from runtime_bridge import install_runtime_bridge
-
-        install_runtime_bridge()
-    elif objects == 5:
-        from runtime_bridge5 import install_runtime_bridge5
-
-        install_runtime_bridge5()
-    else:
-        from runtime_bridge6 import install_runtime_bridge6
-
-        install_runtime_bridge6()
-
-    from rlinf.envs.infinigen.infinigen_env import InfinigenEnv
-
-    original = InfinigenEnv._make_env_function
-
-    def factory(self, proc_index=0):
-        create_env = original(self, proc_index)
-
-        def create():
-            wrapped = create_env()
-            from rlinf.envs.infinigen import v2_support
-
-            v2_support.FUNCTIONS.update(
-                eraser_external_only=external_only,
-                motion_a_restore=restore,
-                motion_a_targets=move_targets,
-            )
-            return wrapped
-
-        return create
-
-    InfinigenEnv._make_env_function = factory
